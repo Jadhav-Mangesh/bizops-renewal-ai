@@ -1,0 +1,15 @@
+streamlit
+pandas
+numpy
+matplotlib
+plotly
+openai
+python-dotenv
+thefuzz
+scikit-learn
+markdown
+python-dateutil
+seaborn
+ipykernel
+nbformat
+nbconvert

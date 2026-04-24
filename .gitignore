@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.env
+.venv/
+env/
+build/
+dist/
+
+# Notebooks
+.ipynb_checkpoints
+
+# Project specific
+outputs/*
+!outputs/final_risk_scores.csv
+!outputs/.gitkeep
+
+# IDEs
+.vscode/
+.idea/
+
+# Streamlit
+.streamlit/secrets.toml
