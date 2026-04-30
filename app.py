@@ -1,18 +1,168 @@
+import logging
+import os
 import streamlit as st
 import pandas as pd
 import plotly.express as px
-import os
 from pathlib import Path
-from src.llm_engine import LLMEngine
+from dotenv import load_dotenv
+from src.llm_engine import LLMEngine, generate_response  # noqa: F401  (generate_response available for future use)
+
+# ---------------------------------------------------------------------------
+# Bootstrap: load .env and configure logging before anything else runs
+# ---------------------------------------------------------------------------
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+# Warn early if the API key is missing so it shows up in server logs
+if not (os.getenv("HF_API_KEY") or os.getenv("HUGGINGFACE_API_KEY")):
+    logger.warning(
+        "HF_API_KEY / HUGGINGFACE_API_KEY is not set. "
+        "AI features will use rule-based fallback responses."
+    )
 
 # Initialize LLM Engine
 llm = LLMEngine()
+
 
 @st.cache_data
 def get_ai_translation(text):
     return llm.translate_to_english(text)
 
-# Page Configuration
+
+def build_prompt(data: dict) -> str:
+    """
+    Dynamically build a risk-analysis prompt from actual account data.
+    Handles missing / empty fields gracefully so the LLM always receives
+    a well-formed, context-rich prompt.
+    """
+    name            = data.get("account_name", "Unknown Account")
+    score           = data.get("risk_score", 0)
+    tier            = data.get("risk_tier", "Unknown")
+    reasons         = data.get("top_3_reasons", "N/A")
+    nps             = data.get("latest_nps", "N/A")
+    usage_3m        = data.get("usage_change_3m", 0)
+    usage_6m        = data.get("usage_change_6m", 0)
+    user_drop       = data.get("active_user_drop", 0)
+    p1_tickets      = int(data.get("p1_ticket_count", 0))
+    open_tickets    = int(data.get("unresolved_ticket_count", 0))
+    days_left       = int(data.get("renewal_days_remaining", 365))
+    competitor_flag = int(data.get("competitor_mention_flag", 0))
+    legacy_sdk      = bool(data.get("is_legacy_sdk", False))
+    comment_raw     = str(data.get("verbatim_comment", "")).strip()
+    comment         = comment_raw if comment_raw not in ("", "0", "nan", "None") else None
+
+    # -- Build conditional signal blocks --
+    sentiment_block = (
+        f'  Customer verbatim feedback: "{comment}"'
+        if comment
+        else "  No verbatim customer feedback available for this cycle."
+    )
+
+    if p1_tickets >= 1:
+        ticket_block = f"  ⚠️  {p1_tickets} open P1 (critical) ticket(s) — immediate escalation required."
+    elif open_tickets >= 3:
+        ticket_block = f"  {open_tickets} unresolved tickets indicating support backlog."
+    else:
+        ticket_block = f"  {open_tickets} open tickets — no critical escalation signals."
+
+    if days_left <= 30:
+        renewal_block = f"  🚨 Renewal in {days_left} days — urgent outreach needed."
+    elif days_left <= 90:
+        renewal_block = f"  Renewal in {days_left} days — proactive engagement window."
+    else:
+        renewal_block = f"  Renewal in {days_left} days — monitoring phase."
+
+    competitor_block = (
+        "  ⚠️  Competitor mentioned in recent calls — Value Defense session recommended."
+        if competitor_flag
+        else "  No competitor mentions detected."
+    )
+
+    sdk_block = (
+        "  Account is on a legacy SDK (v3 deprecation risk) — migration plan needed."
+        if legacy_sdk
+        else "  SDK version is current."
+    )
+
+    prompt = f"""\
+You are a Senior Customer Success BizOps Analyst.
+
+Analyse the account signals below and respond with ONLY a valid JSON object.
+Do NOT include markdown fences, explanations, or any text outside the JSON.
+
+Required format (respond with exactly this structure):
+{{"summary": "<2 concise sentences about the risk situation>", "next_step": "<1 actionable sentence>"}}
+
+Account: {name}
+Risk Score: {score}/100  |  Risk Tier: {tier}
+Top Risk Drivers: {reasons}
+NPS Score: {nps}
+Usage Change (3m): {usage_3m:.1f}%  |  Usage Change (6m): {usage_6m:.1f}%
+Active User Drop: {user_drop}
+
+Support: {ticket_block}
+Renewal: {renewal_block}
+Competitor Signals: {competitor_block}
+SDK Status: {sdk_block}
+Customer Sentiment: {sentiment_block}
+
+JSON response:"""
+    return prompt
+
+
+def safe_parse(raw: str, fallback_summary: str = "") -> dict:
+    """
+    Robustly extract a JSON object from the LLM response.
+
+    Strategy:
+    1. Strip markdown fences (```json ... ```) if present
+    2. Try direct json.loads on the cleaned string
+    3. Use regex to find the first {...} block in free-form text
+    4. Fall back to displaying raw text as the summary
+    """
+    import json as _json
+    import re
+
+    if not raw:
+        return {"summary": fallback_summary or "Analysis unavailable.", "next_step": None}
+
+    # Step 1: strip markdown fences
+    clean = raw.strip()
+    clean = re.sub(r"^```(?:json)?\s*", "", clean)   # leading fence
+    clean = re.sub(r"\s*```$", "", clean)              # trailing fence
+    clean = clean.strip()
+
+    # Step 2: direct parse
+    try:
+        data = _json.loads(clean)
+        if isinstance(data, dict):
+            if "next_step" not in data and "action" in data:
+                data["next_step"] = data["action"]
+            return data
+    except _json.JSONDecodeError:
+        pass
+
+    # Step 3: regex — find the first {...} block in the response
+    match = re.search(r"\{[^{}]*\}", clean, re.DOTALL)
+    if match:
+        try:
+            data = _json.loads(match.group())
+            if isinstance(data, dict):
+                if "next_step" not in data and "action" in data:
+                    data["next_step"] = data["action"]
+                return data
+        except _json.JSONDecodeError:
+            pass
+
+    # Step 4: use raw text as summary
+    logger.warning("safe_parse: could not extract JSON. Raw (200ch): %s", raw[:200])
+    return {"summary": raw[:400], "next_step": None}
+
 st.set_page_config(
     page_title="Renewal Intelligence Engine",
     layout="wide",
@@ -142,11 +292,14 @@ def load_final_scores():
             df[col] = df[col].fillna("").astype(str)
 
     # Sanitize any remaining object columns automatically
-    for col in df.select_dtypes(include=["object", "string"]).columns:
+    for col in df.select_dtypes(include="object").columns:
         df[col] = df[col].fillna("").astype(str)
 
     # Global Cleanliness Pass for numerical columns
-    df = df.fillna(0)
+    # Ensure this doesn't overwrite string columns with integer 0s if they somehow had NaN
+    # We will only fillna(0) on numeric columns to be safe
+    numeric_cols = df.select_dtypes(include=["number"]).columns
+    df[numeric_cols] = df[numeric_cols].fillna(0)
     
     df['contract_end_date'] = pd.to_datetime(df['contract_end_date'])
     return df
@@ -274,17 +427,43 @@ if selected_acc:
     with st.container():
         st.markdown("#### 🤖 AI Strategic Insight")
         with st.spinner("Analyzing account signals..."):
-            analysis = llm.get_structured_risk_analysis(acc_row.to_dict())
-            
+            # Build a fully dynamic prompt from actual row data
+            prompt = build_prompt(acc_row.to_dict())
+            raw_response = generate_response(prompt)
+
+            # Robust JSON extraction — handles fences, free-form text, partial JSON
+            fallback_name = acc_row.get("account_name", "This account")
+            analysis = safe_parse(
+                raw_response,
+                fallback_summary=f"{fallback_name} shows elevated risk signals requiring immediate review.",
+            )
+
             ai_col1, ai_col2 = st.columns([1.5, 1], gap="medium")
-            
+
             with ai_col1:
                 st.markdown("**Strategic Summary**")
                 st.write(analysis.get("summary", "Analysis unavailable."))
-                
+
             with ai_col2:
                 st.markdown("**Recommended Next Step**")
-                st.success(analysis.get("next_step", "No recommendation available."))
+                next_step = analysis.get("next_step")
+                if next_step:
+                    st.success(next_step)
+                else:
+                    # Dynamic rule-based fallback using actual data
+                    acc = acc_row.to_dict()
+                    if int(acc.get("p1_ticket_count", 0)) >= 1:
+                        st.success("Initiate immediate executive escalation for open P1 tickets.")
+                    elif int(acc.get("renewal_days_remaining", 365)) <= 30:
+                        st.success("Launch urgent renewal outreach — contract expires within 30 days.")
+                    elif int(acc.get("competitor_mention_flag", 0)) == 1:
+                        st.success("Engage AE for a Value Defense session to counter competitor mentions.")
+                    elif float(acc.get("usage_change_3m", 0)) < -25:
+                        st.success("Deploy adoption workshop and 30-day re-engagement plan.")
+                    elif float(acc.get("latest_nps", 10)) <= 6:
+                        st.success("Schedule stakeholder 'Listen and Recovery' call to address NPS concerns.")
+                    else:
+                        st.info("Continue monitoring — schedule standard Executive Business Review.")
     
     st.markdown("<br>", unsafe_allow_html=True)
     
@@ -306,15 +485,17 @@ if selected_acc:
             
     with d2:
         st.markdown("#### 💬 Customer Sentiment")
-        comment = acc_row['verbatim_comment']
-        if comment and str(comment) != '0' and str(comment) != 'nan':
-            st.info(f'"{comment}"')
-            
+        comment_raw = str(acc_row.get('verbatim_comment', '')).strip()
+        has_comment = comment_raw not in ("", "0", "nan", "None")
+
+        if has_comment:
+            st.info(f'"{comment_raw}"')
+
             # Show translation button if non-ASCII characters detected
-            if any(ord(c) > 127 for c in str(comment)):
+            if any(ord(c) > 127 for c in comment_raw):
                 if st.button("🌐 Translate to English", key=f"trans_{selected_acc}"):
                     with st.spinner("Translating..."):
-                        translated = get_ai_translation(comment)
+                        translated = get_ai_translation(comment_raw)
                         st.markdown(f"""
                         <div style="background-color: #111827; padding: 12px; border-radius: 8px; border: 1px dashed #38BDF8; margin-top: 10px;">
                             <small style="color: #38BDF8;">English Translation:</small><br>
@@ -322,7 +503,30 @@ if selected_acc:
                         </div>
                         """, unsafe_allow_html=True)
         else:
-            st.markdown("_No qualitative feedback recorded for this cycle._")
+            # No verbatim comment — surface key signal data instead
+            acc = acc_row.to_dict()
+            nps_val   = float(acc.get("latest_nps", 10))
+            det_flag  = int(acc.get("detractor_flag", 0))
+            neg_flag  = int(acc.get("negative_note_flag", 0))
+            comp_flag = int(acc.get("competitor_mention_flag", 0))
+
+            st.caption("_No verbatim comment recorded. Inferred sentiment signals:_")
+
+            if det_flag:
+                st.error("🔴 Detractor flag raised — customer likely dissatisfied.")
+            elif nps_val <= 6:
+                st.warning(f"🟠 NPS Score: {nps_val:.0f} — Detractor range. High churn risk.")
+            elif nps_val <= 8:
+                st.warning(f"🟡 NPS Score: {nps_val:.0f} — Passive. Monitor closely.")
+            else:
+                st.success(f"🟢 NPS Score: {nps_val:.0f} — Promoter. Low sentiment risk.")
+
+            if neg_flag:
+                st.warning("⚠️ Negative sentiment detected in CSM notes.")
+            if comp_flag:
+                st.warning("⚠️ Competitor mentioned in recent customer calls.")
+            if not (det_flag or neg_flag or comp_flag) and nps_val > 8:
+                st.info("No negative sentiment signals detected this cycle.")
 
     # Metadata Table
     with st.expander("View Full Account Context"):

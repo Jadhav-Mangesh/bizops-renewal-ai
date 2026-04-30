@@ -3,7 +3,9 @@ pandas
 numpy
 matplotlib
 plotly
-openai
+transformers
+torch
+huggingface-hub
 python-dotenv
 thefuzz
 scikit-learn
